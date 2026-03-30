@@ -53,4 +53,10 @@ const employeeSchema = new mongoose.Schema(
   }
 )
 
+// ⭐⭐⭐ PERFORMANCE INDEXES ⭐⭐⭐
+employeeSchema.index({ createdAt: -1 })           // For sorting employees
+employeeSchema.index({ status: 1 })              // For filtering by status
+employeeSchema.index({ role: 1 })                // For filtering by role
+employeeSchema.index({ activeId: 1 })            // For finding employees with active bookings
+
 module.exports = mongoose.model("Employee", employeeSchema)

@@ -1,5 +1,6 @@
 const express = require("express")
 const cors = require("cors")
+const compression = require("compression")  // ⭐ Response compression
 require("dotenv").config()
 
 const connectDB = require("./config/db")
@@ -10,6 +11,7 @@ connectDB()
 const app = express()
 
 // ⭐⭐⭐ GLOBAL MIDDLEWARES (VERY IMPORTANT → must be BEFORE routes)
+app.use(compression())  // ⭐ Compress responses (smaller payloads)
 app.use(cors())
 app.use(express.json())
 app.use(express.urlencoded({ extended: true }))

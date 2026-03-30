@@ -5,6 +5,7 @@ const Admin = require("../models/Admin")
 const Employee = require("../models/Employee")
 const Booking = require("../models/Booking")
 const mongoose = require("mongoose")
+const cacheService = require("../services/cacheService")
 
 const jwt = require("jsonwebtoken")
 const bcrypt = require("bcryptjs")
@@ -94,11 +95,26 @@ router.post("/login", async (req, res) => {
 
 // ───────────────────────── EMPLOYEES ─────────────────────────
 
-// GET employees
+// GET employees - WITH CACHE
 router.get("/employees", verifyToken, async (req, res) => {
   try {
-    const employees = await Employee.find().sort({ createdAt: -1 })
-    res.json({ success: true, employees })
+    const cacheKey = 'employees:all'
+
+    // Check cache first
+    const cached = cacheService.get(cacheKey)
+    if (cached) {
+      return res.json({ success: true, employees: cached, cached: true })
+    }
+
+    const employees = await Employee.find()
+      .select('-__v')  // Exclude __v field
+      .sort({ createdAt: -1 })
+      .lean()
+
+    // Cache for 2 minutes
+    cacheService.set(cacheKey, employees, 2 * 60 * 1000)
+
+    res.json({ success: true, employees, cached: false })
   } catch (err) {
     res.status(500).json({ success: false, message: err.message })
   }
@@ -110,6 +126,10 @@ router.post("/employees", verifyToken, async (req, res) => {
     const { name, role, phone, email, status } = req.body
     const emp = new Employee({ name, role, phone, email, status })
     await emp.save()
+
+    // Invalidate employees cache
+    cacheService.del('employees:all')
+
     res.json({ success: true, employee: emp })
   } catch (err) {
     res.status(500).json({ success: false, message: err.message })
@@ -119,9 +139,23 @@ router.post("/employees", verifyToken, async (req, res) => {
 // DELETE employee
 router.delete("/employees/:id", verifyToken, async (req, res) => {
   try {
-    await Employee.findByIdAndDelete(req.params.id)
+    const employeeId = req.params.id
+
+    if (!mongoose.Types.ObjectId.isValid(employeeId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid employee ID format"
+      })
+    }
+
+    await Employee.findByIdAndDelete(employeeId)
+
+    // Invalidate employees cache
+    cacheService.del('employees:all')
+
     res.json({ success: true, message: "Employee deleted" })
   } catch (err) {
+    console.error("❌ Delete Employee Error:", err)
     res.status(500).json({ success: false, message: err.message })
   }
 })
@@ -131,6 +165,22 @@ router.delete("/employees/:id", verifyToken, async (req, res) => {
 router.patch("/bookings/:id/assign", verifyToken, async (req, res) => {
   try {
     const { employeeId } = req.body
+    const bookingId = req.params.id
+
+    // Validate IDs format
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID format"
+      })
+    }
+
+    if (!employeeId || !mongoose.Types.ObjectId.isValid(employeeId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid employee ID format"
+      })
+    }
 
     const emp = await Employee.findById(employeeId)
     if (!emp) {
@@ -141,13 +191,13 @@ router.patch("/bookings/:id/assign", verifyToken, async (req, res) => {
     }
 
     const booking = await Booking.findByIdAndUpdate(
-      req.params.id,
+      bookingId,
       {
         status: "assigned",
         assignedTo: emp.name,
         assignedEmployeeId: employeeId
       },
-      { new: true }
+      { new: true, runValidators: true }
     )
 
     if (!booking) {
@@ -162,13 +212,17 @@ router.patch("/bookings/:id/assign", verifyToken, async (req, res) => {
       { $inc: { assigned: 1 }, activeId: booking._id }
     )
 
+    // Invalidate cached data
+    cacheService.invalidateBookings()
+
     res.json({ success: true, booking })
 
   } catch (err) {
-    console.log(err)
-    res.status(500).json({
+    console.error("❌ Assign Booking Error:", err)
+    console.error("❌ Stack:", err.stack)
+    return res.status(500).json({
       success: false,
-      message: "Server error"
+      message: "Server error while assigning booking"
     })
   }
 })
@@ -178,8 +232,17 @@ router.patch("/bookings/:id/assign", verifyToken, async (req, res) => {
 router.patch("/bookings/:id/complete", verifyToken, async (req, res) => {
   try {
     const { remarks } = req.body
+    const bookingId = req.params.id
 
-    const booking = await Booking.findById(req.params.id)
+    // Validate booking ID format
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID format"
+      })
+    }
+
+    const booking = await Booking.findById(bookingId)
 
     if (!booking) {
       return res.status(404).json({
@@ -188,11 +251,28 @@ router.patch("/bookings/:id/complete", verifyToken, async (req, res) => {
       })
     }
 
+    // Update booking fields
     booking.status = "completed"
-    booking.completionRemarks = remarks
+    booking.completionRemarks = remarks || ""
     booking.completedAt = new Date()
 
-    await booking.save()
+    // Sanitize: Clear invalid assignedEmployeeId to prevent CastError on save
+    if (booking.assignedEmployeeId && !mongoose.Types.ObjectId.isValid(booking.assignedEmployeeId)) {
+      console.warn("⚠ Invalid assignedEmployeeId found, clearing it:", booking.assignedEmployeeId)
+      booking.assignedEmployeeId = null
+    }
+
+    try {
+      await booking.save()
+    } catch (saveErr) {
+      console.error("❌ Booking save failed:", saveErr.message)
+      console.error("❌ Booking data:", {
+        _id: booking._id,
+        assignedEmployeeId: booking.assignedEmployeeId,
+        status: booking.status
+      })
+      throw saveErr  // Re-throw to be caught by outer catch
+    }
 
     // reduce employee load
     if (booking.assignedEmployeeId) {
@@ -220,6 +300,9 @@ router.patch("/bookings/:id/complete", verifyToken, async (req, res) => {
       }
     }
 
+    // Invalidate cached data
+    cacheService.invalidateBookings()
+
     res.json({
       success: true,
       message: "Booking completed",
@@ -234,6 +317,17 @@ router.patch("/bookings/:id/complete", verifyToken, async (req, res) => {
       message: "Server error while completing booking"
     })
   }
+})
+
+
+// ───────────────────────── DEBUG: CACHE STATS ─────────────────────────
+router.get("/cache-stats", verifyToken, (req, res) => {
+  const stats = require("../services/cacheService").stats()
+  res.json({
+    success: true,
+    message: "Cache statistics",
+    stats
+  })
 })
 
 
